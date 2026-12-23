@@ -7,6 +7,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Microsoft.Win32;
 
 namespace Eu4ModManager;
@@ -25,6 +26,8 @@ public partial class MainWindow : Window
     private string filter = "all";
     private Point dragOrigin;
     private OrderRow? dragRow;
+    private readonly HashSet<ulong> pendingWorkshopDownloads = [];
+    private readonly DispatcherTimer workshopTimer = new() { Interval = TimeSpan.FromSeconds(4) };
 
     private Profile? ActiveProfile => ProfileList.SelectedItem as Profile;
 
@@ -32,6 +35,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         Loaded += Initialize;
+        workshopTimer.Tick += CheckWorkshopDownloads;
     }
 
     private void Initialize(object sender, RoutedEventArgs e)
@@ -530,8 +534,47 @@ public partial class MainWindow : Window
         SetStatus($"已刷新 {mods.Count} 个模组");
     });
 
-    private void OpenWorkshop_Click(object sender, RoutedEventArgs e) =>
-        Run(() => Open("https://steamcommunity.com/app/236850/workshop/"));
+    private void OpenWorkshop_Click(object sender, RoutedEventArgs e) => Run(() =>
+    {
+        if (library?.GameDirectory is null)
+            throw new InvalidOperationException("没有找到 Steam 版 EU4。");
+        if (!IsRunning("steam"))
+            throw new InvalidOperationException("请先打开 Steam 并登录。");
+        if (IsRunning("eu4"))
+            throw new InvalidOperationException("请先退出 EU4，再打开创意工坊。");
+        var window = new WorkshopWindow(library.GameDirectory, id =>
+        {
+            pendingWorkshopDownloads.Add(id);
+            workshopTimer.Start();
+        }, () =>
+        {
+            RefreshLibrary();
+            DrawRows();
+        }) { Owner = this };
+        window.ShowDialog();
+    });
+
+    private void CheckWorkshopDownloads(object? sender, EventArgs e)
+    {
+        Run(() =>
+        {
+            if (library is null)
+                return;
+            var completed = pendingWorkshopDownloads.Where(library.IsWorkshopInstalled).ToList();
+            if (completed.Count == 0)
+                return;
+            RefreshLibrary();
+            var available = completed.Where(id => mods.TryGetValue($"steam:{id}", out var mod) && mod.Available).ToList();
+            if (available.Count == 0)
+                return;
+            foreach (var id in available)
+                pendingWorkshopDownloads.Remove(id);
+            DrawRows();
+            SetStatus($"Steam 模组下载完成，模组库已刷新");
+            if (pendingWorkshopDownloads.Count == 0)
+                workshopTimer.Stop();
+        });
+    }
 
     private void OpenModPage_Click(object sender, RoutedEventArgs e)
     {

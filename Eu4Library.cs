@@ -78,6 +78,24 @@ public sealed class Eu4Library(string userDirectory, string? gameDirectory, IRea
     public string LoadFile => Path.Combine(UserDirectory, "dlc_load.json");
     public string BackupDirectory => Path.Combine(UserDirectory, ".eu4-mod-manager", "backups");
 
+    public bool IsWorkshopInstalled(ulong id)
+    {
+        foreach (var library in steamLibraries)
+        {
+            var manifest = Path.Combine(library, "steamapps", "workshop", $"appworkshop_{WorkshopId}.acf");
+            if (!File.Exists(manifest))
+                continue;
+            string text;
+            try { text = File.ReadAllText(manifest); }
+            catch (IOException) { continue; }
+            var section = Regex.Match(text, @"""WorkshopItemsInstalled""\s*\{(?<items>(?:[^{}]|\{[^{}]*\})*)\}");
+            if (section.Success && Regex.IsMatch(section.Groups["items"].Value,
+                    $@"(?m)^\s*""{id}""\s*\{{"))
+                return true;
+        }
+        return false;
+    }
+
     public static Eu4Library Detect()
     {
         var documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);

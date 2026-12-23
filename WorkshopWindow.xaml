@@ -1,0 +1,61 @@
+<Window x:Class="Eu4ModManager.WorkshopWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Steam 创意工坊" Width="930" Height="690" MinWidth="700" MinHeight="480"
+        WindowStartupLocation="CenterOwner" Background="#101820" Foreground="#E8EEF1"
+        FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="13">
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel Margin="0,0,0,14">
+            <TextBlock Text="Steam 创意工坊" FontSize="23" FontWeight="SemiBold"/>
+            <TextBlock Text="搜索 EU4 模组，订阅后由 Steam 下载。" Foreground="#9DACB8" Margin="0,5,0,0"/>
+        </StackPanel>
+        <DockPanel Grid.Row="1" Margin="0,0,0,12">
+            <Button x:Name="SearchButton" DockPanel.Dock="Right" Content="搜索" Click="Search_Click"
+                    Padding="18,7" Margin="8,0,0,0" Background="#EABF7E" Foreground="#17222D"/>
+            <TextBox x:Name="SearchInput" Padding="10,8" KeyDown="SearchInput_KeyDown"
+                     ToolTip="输入模组名称，留空显示热门模组" AutomationProperties.Name="搜索创意工坊"/>
+        </DockPanel>
+        <ListBox x:Name="Results" Grid.Row="2" Background="#17222D" Foreground="#E8EEF1"
+                 BorderBrush="#30404D" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+            <ListBox.ItemContainerStyle>
+                <Style TargetType="ListBoxItem">
+                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                    <Setter Property="Padding" Value="9"/>
+                </Style>
+            </ListBox.ItemContainerStyle>
+            <ListBox.ItemTemplate>
+                <DataTemplate>
+                    <Grid Margin="0,1">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="125"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                            <TextBlock Text="{Binding IdText}" Foreground="#9DACB8" Margin="0,5,0,0"/>
+                        </StackPanel>
+                        <TextBlock Grid.Column="1" Text="{Binding Status}" Foreground="#9CD1B8"
+                                   VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,12,0"/>
+                        <Button Grid.Column="2" Content="订阅" IsEnabled="{Binding CanSubscribe}"
+                                Click="Subscribe_Click" Padding="14,6"/>
+                    </Grid>
+                </DataTemplate>
+            </ListBox.ItemTemplate>
+        </ListBox>
+        <Grid Grid.Row="3" Margin="0,12,0,0">
+            <TextBlock x:Name="StatusText" Foreground="#9DACB8" VerticalAlignment="Center"
+                       TextTrimming="CharacterEllipsis" Margin="0,0,180,0"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button x:Name="PreviousButton" Content="上一页" Click="Previous_Click" Padding="10,6" Margin="0,0,7,0"/>
+                <Button x:Name="NextButton" Content="下一页" Click="Next_Click" Padding="10,6"/>
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

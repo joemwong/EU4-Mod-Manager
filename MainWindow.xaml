@@ -301,7 +301,7 @@
                         </StackPanel>
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                             <Button Content="刷新" Click="Refresh_Click" Padding="9,5" Margin="0,0,6,0"/>
-                            <Button Content="Steam 创意工坊 ↗" Click="OpenWorkshop_Click" Padding="9,5"/>
+                            <Button Content="浏览创意工坊" Click="OpenWorkshop_Click" Padding="9,5"/>
                         </StackPanel>
                     </Grid>
 
