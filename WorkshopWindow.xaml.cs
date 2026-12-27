@@ -13,6 +13,8 @@ public partial class WorkshopWindow : Window
 {
     private readonly Action refreshLibrary;
     private readonly Action<ulong> trackDownload;
+    private readonly ulong? dependencyId;
+    private readonly bool downloadMod;
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(250) };
     private readonly List<WorkshopItem> items = [];
     private readonly Dictionary<ulong, CallResult<RemoteStorageSubscribePublishedFileResult_t>> subscriptions = [];
@@ -21,19 +23,23 @@ public partial class WorkshopWindow : Window
     private UGCQueryHandle_t queryHandle;
     private bool querying;
     private bool initialized;
+    private bool processingCallbacks;
+    private bool closeAfterCallbacks;
     private SteamWorkshopApi? api;
     private uint page = 1;
     private uint total;
     private string search = "";
     private int ticks;
-    private static bool resolverInstalled;
-    private static string? steamLibrary;
+    private int dependencyExpected;
 
-    public WorkshopWindow(string gameDirectory, Action<ulong> trackDownload, Action refreshLibrary)
+    public WorkshopWindow(string gameDirectory, Action<ulong> trackDownload, Action refreshLibrary,
+        ulong? dependencyId = null, bool downloadMod = false)
     {
         InitializeComponent();
         this.refreshLibrary = refreshLibrary;
         this.trackDownload = trackDownload;
+        this.dependencyId = dependencyId;
+        this.downloadMod = downloadMod;
         Results.ItemsSource = items;
         Loaded += (_, _) => InitializeSteam(gameDirectory);
         Closing += OnClosing;
@@ -44,16 +50,10 @@ public partial class WorkshopWindow : Window
     {
         try
         {
-            steamLibrary = Path.Combine(gameDirectory, "steam_api64.dll");
+            var steamLibrary = Path.Combine(gameDirectory, "steam_api64.dll");
             if (!File.Exists(steamLibrary))
                 throw new InvalidOperationException("没有找到 EU4 的 Steam 接口文件。");
-            if (!resolverInstalled)
-            {
-                NativeLibrary.SetDllImportResolver(typeof(SteamAPI).Assembly, (name, _, _) =>
-                    name == "steam_api64" || name == "steam_api64.dll"
-                        ? NativeLibrary.Load(steamLibrary!) : IntPtr.Zero);
-                resolverInstalled = true;
-            }
+            SteamWorkshopApi.Configure(steamLibrary);
 
             Environment.SetEnvironmentVariable("SteamAppId", "236850");
             Environment.SetEnvironmentVariable("SteamGameId", "236850");
@@ -62,7 +62,10 @@ public partial class WorkshopWindow : Window
             initialized = true;
             api = new SteamWorkshopApi(steamLibrary);
             timer.Start();
-            Search();
+            if (dependencyId is { } id)
+                FindDependencies(id);
+            else
+                Search();
         }
         catch (Exception error) when (error is InvalidOperationException or DllNotFoundException
             or BadImageFormatException or EntryPointNotFoundException)
@@ -135,16 +138,27 @@ public partial class WorkshopWindow : Window
 
     private void Subscribe_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { DataContext: WorkshopItem item } || subscriptions.ContainsKey(item.Id))
+        if (sender is not Button { DataContext: WorkshopItem item })
+            return;
+        Subscribe(item);
+    }
+
+    private void Subscribe(WorkshopItem item)
+    {
+        if (item.Subscribed || item.Pending || subscriptions.ContainsKey(item.Id))
             return;
         item.Pending = true;
+        item.Error = null;
         item.Notify();
         var call = CallResult<RemoteStorageSubscribePublishedFileResult_t>.Create((result, failure) =>
         {
             subscriptions.Remove(item.Id);
             item.Pending = false;
             if (failure || result.m_eResult != EResult.k_EResultOK)
+            {
+                item.Error = $"订阅失败（{result.m_eResult}）";
                 StatusText.Text = $"订阅失败（{result.m_eResult}），请检查 Steam 登录状态。";
+            }
             else
             {
                 installing.Add(item.Id);
@@ -157,9 +171,158 @@ public partial class WorkshopWindow : Window
         call.Set(api!.Subscribe(item.Id));
     }
 
+    private void FindDependencies(ulong id)
+    {
+        queryHandle = api!.CreateDetails([id]);
+        if (queryHandle == UGCQueryHandle_t.Invalid)
+        {
+            StatusText.Text = "无法查询该模组的工坊信息。";
+            return;
+        }
+        if (!api.SetReturnChildren(queryHandle))
+        {
+            api.ReleaseQuery(queryHandle);
+            StatusText.Text = "Steam 无法返回该模组的依赖信息。";
+            return;
+        }
+        querying = true;
+        UpdateButtons();
+        StatusText.Text = downloadMod ? "正在查询缺失模组…" : "正在查询作者标注的工坊依赖…";
+        queryResult = CallResult<SteamUGCQueryCompleted_t>.Create(DependencyParentCompleted);
+        queryResult.Set(api.SendQuery(queryHandle));
+    }
+
+    private void DependencyParentCompleted(SteamUGCQueryCompleted_t result, bool failure)
+    {
+        ulong[] ids = [];
+        string? error = null;
+        try
+        {
+            if (failure || result.m_eResult != EResult.k_EResultOK || result.m_unNumResultsReturned != 1
+                || !api!.GetResult(queryHandle, 0, out var item) || item.m_eResult != EResult.k_EResultOK
+                || item.m_nConsumerAppID.m_AppId != 236850)
+                error = "无法读取该 EU4 模组的工坊信息，请检查网络或工坊页面。";
+            else if (downloadMod)
+                ids = [dependencyId!.Value];
+            else if (item.m_unNumChildren == 0)
+                error = "作者没有在 Steam 工坊列出必需模组。描述文件中的排序依赖名称可在上方搜索。";
+            else if (item.m_unNumChildren > 100)
+                error = "该模组的工坊依赖数量超过 100，请在工坊页面查看。";
+            else
+            {
+                ids = new ulong[item.m_unNumChildren];
+                if (!api.GetChildren(queryHandle, 0, ids))
+                    error = "无法读取工坊依赖列表，请重试。";
+                else
+                    ids = ids.Where(id => id != 0 && id != dependencyId).Distinct().ToArray();
+            }
+        }
+        finally
+        {
+            api!.ReleaseQuery(queryHandle);
+            querying = false;
+        }
+        if (error is not null)
+        {
+            StatusText.Text = error;
+            StatusText.ToolTip = error;
+            UpdateButtons();
+            return;
+        }
+        if (ids.Length == 0)
+        {
+            StatusText.Text = "没有可下载的工坊依赖。";
+            UpdateButtons();
+            return;
+        }
+        queryHandle = api!.CreateDetails(ids);
+        if (queryHandle == UGCQueryHandle_t.Invalid)
+        {
+            StatusText.Text = "无法查询依赖模组详情。";
+            UpdateButtons();
+            return;
+        }
+        dependencyExpected = ids.Length;
+        querying = true;
+        StatusText.Text = "正在检查订阅状态…";
+        queryResult = CallResult<SteamUGCQueryCompleted_t>.Create(DependencyDetailsCompleted);
+        queryResult.Set(api.SendQuery(queryHandle));
+    }
+
+    private void DependencyDetailsCompleted(SteamUGCQueryCompleted_t result, bool failure)
+    {
+        try
+        {
+            if (failure || result.m_eResult != EResult.k_EResultOK)
+            {
+                StatusText.Text = "无法读取依赖模组详情，请重试。";
+                return;
+            }
+            items.Clear();
+            var unavailable = Math.Max(0, dependencyExpected - (int)result.m_unNumResultsReturned);
+            for (uint index = 0; index < result.m_unNumResultsReturned; index++)
+            {
+                if (!api!.GetResult(queryHandle, index, out var item) || item.m_eResult != EResult.k_EResultOK
+                    || item.m_nConsumerAppID.m_AppId != 236850)
+                {
+                    unavailable++;
+                    continue;
+                }
+                items.Add(new WorkshopItem(item.m_nPublishedFileId.m_PublishedFileId, item.m_rgchTitle));
+            }
+            Results.Items.Refresh();
+            RefreshItems();
+            var missing = items.Where(item => !item.Subscribed).ToList();
+            var waiting = 0;
+            foreach (var item in items.Where(item => item.Subscribed))
+            {
+                var state = api!.GetState(item.Id);
+                if (state.HasFlag(EItemState.k_EItemStateInstalled))
+                    continue;
+                if (state.HasFlag(EItemState.k_EItemStateDownloading)
+                    || state.HasFlag(EItemState.k_EItemStateDownloadPending)
+                    || api.Download(item.Id))
+                {
+                    installing.Add(item.Id);
+                    trackDownload(item.Id);
+                    waiting++;
+                }
+                else
+                    unavailable++;
+            }
+            total = 0;
+            StatusText.Text = missing.Count == 0
+                ? (unavailable > 0 ? $"有 {unavailable} 项无法读取或下载。"
+                    : waiting > 0 ? $"已通知 Steam 下载 {waiting} 个模组。"
+                    : downloadMod ? "Steam 显示该模组已安装。如仍缺失，请在 Steam 中检查模组文件。"
+                    : "所列工坊模组均已订阅。")
+                : $"正在订阅 {missing.Count} 个工坊模组{(unavailable > 0 ? $"，{unavailable} 项无法读取" : "")}。";
+            foreach (var item in missing)
+                Subscribe(item);
+        }
+        finally
+        {
+            api!.ReleaseQuery(queryHandle);
+            querying = false;
+            UpdateButtons();
+        }
+    }
+
     private void Tick(object? sender, EventArgs e)
     {
-        SteamAPI.RunCallbacks();
+        if (processingCallbacks)
+            return;
+        processingCallbacks = true;
+        try { SteamAPI.RunCallbacks(); }
+        finally
+        {
+            processingCallbacks = false;
+            if (closeAfterCallbacks)
+            {
+                closeAfterCallbacks = false;
+                Dispatcher.BeginInvoke(Close, DispatcherPriority.Background);
+            }
+        }
         if (++ticks % 4 != 0)
             return;
         var finished = installing.Where(id =>
@@ -187,7 +350,7 @@ public partial class WorkshopWindow : Window
             var id = item.Id;
             var state = api!.GetState(id);
             item.Subscribed = state.HasFlag(EItemState.k_EItemStateSubscribed);
-            item.Status = item.Pending ? "正在订阅…" : !item.Subscribed ? ""
+            item.Status = item.Pending ? "正在订阅…" : item.Error is not null ? item.Error : !item.Subscribed ? ""
                 : state.HasFlag(EItemState.k_EItemStateDownloading)
                     && api.GetDownloadInfo(id, out var done, out var bytes) && bytes > 0
                         ? $"下载中 {done * 100 / bytes}%"
@@ -227,6 +390,12 @@ public partial class WorkshopWindow : Window
     {
         if (!initialized)
             return;
+        if (processingCallbacks)
+        {
+            e.Cancel = true;
+            closeAfterCallbacks = true;
+            return;
+        }
         if (subscriptions.Count > 0)
         {
             e.Cancel = true;
@@ -252,6 +421,7 @@ public partial class WorkshopWindow : Window
         public string Status { get; set; } = "";
         public bool Subscribed { get; set; }
         public bool Pending { get; set; }
+        public string? Error { get; set; }
         public bool CanSubscribe => !Subscribed && !Pending;
         public event PropertyChangedEventHandler? PropertyChanged;
         public void Notify() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));

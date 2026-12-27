@@ -28,6 +28,13 @@ public partial class MainWindow : Window
     private OrderRow? dragRow;
     private readonly HashSet<ulong> pendingWorkshopDownloads = [];
     private readonly DispatcherTimer workshopTimer = new() { Interval = TimeSpan.FromSeconds(4) };
+    private BackgroundWorkshop? backgroundWorkshop;
+    private readonly Queue<(ulong[] Ids, Action<IReadOnlyList<WorkshopDependency>?, string?> Completed)> backgroundQueue = new();
+    private bool closingAfterBackground;
+    private string downloadStatus = "当前没有下载任务。";
+    private Window? downloadWindow;
+    private TextBlock? downloadText;
+    private Button? cancelDownloadButton;
 
     private Profile? ActiveProfile => ProfileList.SelectedItem as Profile;
 
@@ -36,6 +43,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         Loaded += Initialize;
         workshopTimer.Tick += CheckWorkshopDownloads;
+        Closing += MainWindow_Closing;
     }
 
     private void Initialize(object sender, RoutedEventArgs e)
@@ -159,12 +167,12 @@ public partial class MainWindow : Window
         else if (missingDependencies.Count > 0)
         {
             badge = "依赖";
-            issue = $"缺少依赖 {string.Join("、", missingDependencies)}";
+            issue = $"排序依赖未找到 {string.Join("、", missingDependencies)}";
         }
         else if (enabled && disabledDependencies.Count > 0)
         {
             badge = "依赖";
-            issue = $"依赖未启用 {string.Join("、", disabledDependencies)}";
+            issue = $"排序依赖未启用 {string.Join("、", disabledDependencies)}";
         }
         else if (Eu4Library.IsVersionCompatible(mod.SupportedVersion, gameVersion) == false)
         {
@@ -214,6 +222,8 @@ public partial class MainWindow : Window
         ModDetails.ToolTip = ModDetails.Text;
         ModFolderButton.IsEnabled = mod?.ContentPath is not null;
         ModPageButton.IsEnabled = WorkshopId(row?.Key) is not null;
+        ModDependenciesButton.IsEnabled = WorkshopId(row?.Key) is not null;
+        ModDependenciesButton.Content = mod?.Available == false || mod is null ? "下载缺失模组" : "下载缺失依赖";
     }
 
     private void UpdateOrderButtons()
@@ -350,6 +360,155 @@ public partial class MainWindow : Window
             Process.Start(new ProcessStartInfo(library.Executable!) { WorkingDirectory = library.GameDirectory! });
             SetStatus($"已将 {profile.Name} 写入游戏配置并启动 EU4");
         }
+    }
+
+    private void PrepareAndApply(bool launch)
+    {
+        if (library is null || ActiveProfile is not { } profile)
+            return;
+        if (!Directory.Exists(library.UserDirectory))
+            throw new InvalidOperationException("没有找到 EU4 配置目录，请先从 Steam 启动一次 EU4。");
+        EnsureGameIdle();
+        if (launch && (!File.Exists(library.Executable) || !IsRunning("steam")))
+            throw new InvalidOperationException("请先打开 Steam 并确认已安装 EU4，再启动游戏。");
+        var ids = profile.Mods.Where(entry => entry.Enabled)
+            .Select(entry => WorkshopId(entry.Key))
+            .Where(id => id is not null)
+            .Select(id => ulong.TryParse(id, out var value) ? value : 0)
+            .Where(id => id != 0).Distinct().ToArray();
+        if (ids.Length == 0)
+        {
+            Apply(launch);
+            return;
+        }
+        var snapshot = JsonSerializer.Serialize(profile.Mods);
+        StartBackground(ids, (dependencies, error) =>
+        {
+            if (error is not null)
+                return;
+            Run(() =>
+            {
+                if (ActiveProfile?.Id != profile.Id || JsonSerializer.Serialize(profile.Mods) != snapshot)
+                    throw new InvalidOperationException("下载期间播放集已更改，请重新应用。");
+                RefreshLibrary();
+                foreach (var dependency in dependencies!)
+                {
+                    var key = $"steam:{dependency.Id}";
+                    if (!mods.TryGetValue(key, out var mod) || !mod.Available)
+                        throw new InvalidOperationException($"Steam 已完成下载，但未找到 {dependency.Title} 的模组文件。");
+                }
+                foreach (var dependency in dependencies!.Reverse())
+                {
+                    var key = $"steam:{dependency.Id}";
+                    var existing = profile.Mods.FindIndex(entry => Same(entry.Key, key));
+                    if (existing >= 0)
+                    {
+                        if (!profile.Mods[existing].Enabled)
+                        {
+                            var entry = profile.Mods[existing] with { Enabled = true };
+                            profile.Mods.RemoveAt(existing);
+                            profile.Mods.Insert(0, entry);
+                        }
+                    }
+                    else
+                        profile.Mods.Insert(0, new ProfileEntry(key, mods[key].Name, true));
+                }
+                ShowProfiles(profile.Id);
+                Persist();
+                Apply(launch);
+            });
+        });
+    }
+
+    private void StartBackground(IEnumerable<ulong> ids, Action<IReadOnlyList<WorkshopDependency>?, string?> completed)
+    {
+        if (backgroundWorkshop is not null)
+        {
+            backgroundQueue.Enqueue((ids.ToArray(), completed));
+            UpdateDownloadStatus($"已有任务正在运行，另有 {backgroundQueue.Count} 个任务等待处理。");
+            return;
+        }
+        if (library?.GameDirectory is null)
+            throw new InvalidOperationException("没有找到 Steam 版 EU4。");
+        if (!IsRunning("steam"))
+            throw new InvalidOperationException("请先打开 Steam 并登录。");
+        if (IsRunning("eu4"))
+            throw new InvalidOperationException("请先退出 EU4，再检查工坊依赖。");
+        var worker = new BackgroundWorkshop(library.GameDirectory, ids, UpdateDownloadStatus, (dependencies, error) =>
+        {
+            backgroundWorkshop = null;
+            ApplyButton.IsEnabled = library is not null && Directory.Exists(library.UserDirectory);
+            LaunchButton.IsEnabled = library?.Executable is not null;
+            if (cancelDownloadButton is not null)
+                cancelDownloadButton.IsEnabled = false;
+            UpdateDownloadStatus(error ?? "工坊模组已准备就绪。");
+            if (!closingAfterBackground)
+            {
+                completed(dependencies, error);
+                if (backgroundQueue.TryDequeue(out var next))
+                    Dispatcher.BeginInvoke(() => StartBackground(next.Ids, next.Completed), DispatcherPriority.Background);
+            }
+            else
+                Dispatcher.BeginInvoke(Close, DispatcherPriority.Background);
+        });
+        backgroundWorkshop = worker;
+        ApplyButton.IsEnabled = false;
+        LaunchButton.IsEnabled = false;
+        if (cancelDownloadButton is not null)
+            cancelDownloadButton.IsEnabled = true;
+        worker.Start();
+    }
+
+    private void MainWindow_Closing(object? sender, CancelEventArgs e)
+    {
+        if (backgroundWorkshop is null)
+            return;
+        e.Cancel = true;
+        closingAfterBackground = true;
+        backgroundQueue.Clear();
+        backgroundWorkshop.Cancel();
+    }
+
+    private void UpdateDownloadStatus(string text)
+    {
+        downloadStatus = text;
+        if (downloadText is not null)
+            downloadText.Text = text;
+        SetStatus(text.Replace('\n', ' '));
+    }
+
+    private void DownloadStatus_Click(object sender, RoutedEventArgs e)
+    {
+        if (downloadWindow is not null)
+        {
+            downloadWindow.Activate();
+            return;
+        }
+        var window = new Window
+        {
+            Owner = this, Title = "下载状态", Width = 500, Height = 350,
+            MinWidth = 350, MinHeight = 220, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = (Brush)FindResource("Panel"), Foreground = Foreground, FontFamily = FontFamily
+        };
+        var grid = new Grid { Margin = new Thickness(18) };
+        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        downloadText = new TextBlock { Text = downloadStatus, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Top };
+        var scroll = new ScrollViewer { Content = downloadText, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        grid.Children.Add(scroll);
+        cancelDownloadButton = new Button
+        {
+            Content = "取消检查", HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 12, 0, 0), IsEnabled = backgroundWorkshop is not null,
+            Style = (Style)FindResource(typeof(Button))
+        };
+        cancelDownloadButton.Click += (_, _) => backgroundWorkshop?.Cancel();
+        Grid.SetRow(cancelDownloadButton, 1);
+        grid.Children.Add(cancelDownloadButton);
+        window.Content = grid;
+        window.Closed += (_, _) => { downloadWindow = null; downloadText = null; cancelDownloadButton = null; };
+        downloadWindow = window;
+        window.Show();
     }
 
     private static void EnsureGameIdle()
@@ -534,8 +693,31 @@ public partial class MainWindow : Window
         SetStatus($"已刷新 {mods.Count} 个模组");
     });
 
-    private void OpenWorkshop_Click(object sender, RoutedEventArgs e) => Run(() =>
+    private void OpenWorkshop_Click(object sender, RoutedEventArgs e) => Run(() => OpenWorkshop(null, false));
+
+    private void DownloadDependencies_Click(object sender, RoutedEventArgs e) => Run(() =>
     {
+        var row = ModList.SelectedItem as LibraryRow;
+        if (WorkshopId(row?.Key) is not { } id || !ulong.TryParse(id, out var value))
+            throw new InvalidOperationException("该模组没有可用的 Steam 创意工坊 ID。");
+        StartBackground([value], (dependencies, error) =>
+        {
+            if (error is not null)
+                return;
+            Run(() =>
+            {
+                RefreshLibrary();
+                DrawRows(row!.Key);
+                UpdateDownloadStatus(dependencies!.Count == 0 ? "模组已就绪，Steam 未列出直接依赖。"
+                    : $"工坊依赖已下载，共 {dependencies.Count} 个。");
+            });
+        });
+    });
+
+    private void OpenWorkshop(ulong? dependencyId, bool downloadMod)
+    {
+        if (backgroundWorkshop is not null)
+            throw new InvalidOperationException("正在后台检查或下载依赖，请完成或取消后打开创意工坊。");
         if (library?.GameDirectory is null)
             throw new InvalidOperationException("没有找到 Steam 版 EU4。");
         if (!IsRunning("steam"))
@@ -550,9 +732,9 @@ public partial class MainWindow : Window
         {
             RefreshLibrary();
             DrawRows();
-        }) { Owner = this };
+        }, dependencyId, downloadMod) { Owner = this };
         window.ShowDialog();
-    });
+    }
 
     private void CheckWorkshopDownloads(object? sender, EventArgs e)
     {
@@ -594,8 +776,8 @@ public partial class MainWindow : Window
             Run(() => Open(library.UserDirectory));
     }
 
-    private void Apply_Click(object sender, RoutedEventArgs e) => Run(() => Apply(false));
-    private void Launch_Click(object sender, RoutedEventArgs e) => Run(() => Apply(true));
+    private void Apply_Click(object sender, RoutedEventArgs e) => Run(() => PrepareAndApply(false));
+    private void Launch_Click(object sender, RoutedEventArgs e) => Run(() => PrepareAndApply(true));
 
     private void Restore_Click(object sender, RoutedEventArgs e)
     {

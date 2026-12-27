@@ -222,6 +222,7 @@
                     </StackPanel>
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <Button x:Name="DownloadStatusButton" Content="下载状态" Click="DownloadStatus_Click" Margin="0,0,9,0"/>
                     <Button x:Name="ApplyButton" Content="应用配置" Click="Apply_Click" Margin="0,0,9,0"/>
                     <Button x:Name="LaunchButton" Content="应用并启动 EU4" Style="{StaticResource PrimaryButton}"
                             Click="Launch_Click"/>
@@ -385,6 +386,8 @@
                             </Grid.ColumnDefinitions>
                             <TextBlock x:Name="ModDetails" Style="{StaticResource MutedText}" TextTrimming="CharacterEllipsis"/>
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                <Button x:Name="ModDependenciesButton" Content="下载缺失依赖" Style="{StaticResource QuietButton}"
+                                        Click="DownloadDependencies_Click"/>
                                 <Button x:Name="ModFolderButton" Content="打开文件位置" Style="{StaticResource QuietButton}"
                                         Click="OpenModFolder_Click"/>
                                 <Button x:Name="ModPageButton" Content="工坊页面 ↗" Style="{StaticResource QuietButton}"
